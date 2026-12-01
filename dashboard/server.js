@@ -6,8 +6,17 @@ const rateLimit = require('express-rate-limit');
 
 const app = express();
 
-// 7. Them cac header bao mat HTTP co ban
-app.use(helmet());
+// 7. Them cac header bao mat HTTP co ban (cho phep tai Chart.js tu jsdelivr va script inline)
+app.use(helmet({
+  contentSecurityPolicy: {
+    directives: {
+      defaultSrc: ["'self'"],
+      scriptSrc: ["'self'", "'unsafe-inline'", "https://cdn.jsdelivr.net"],
+      styleSrc: ["'self'", "'unsafe-inline'"],
+      connectSrc: ["'self'"]
+    }
+  }
+}));
 app.use(express.json({ limit: '100kb' }));
 
 // 2. Lay cau hinh/secret tu bien moi truong, khong de mac dinh trong code
@@ -19,13 +28,17 @@ if (!SERVICE_SECRET) {
 
 // 1. Gioi han host/cong noi bo (mac dinh 127.0.0.1 thay vi mo toan mang 0.0.0.0)
 const GATEWAY = process.env.GATEWAY_URL || 'http://kong:8000';
+const INTEGRATION_URL = process.env.INTEGRATION_URL || 'http://integration-service:4000';
+const RABBITMQ_API = process.env.RABBITMQ_API || 'http://rabbitmq:15672/api';
+const RABBITMQ_USER = process.env.RABBITMQ_USER || 'guest';
+const RABBITMQ_PASS = process.env.RABBITMQ_PASS || 'guest';
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.BIND_HOST || '127.0.0.1';
 
 // 6. Cau hinh Rate Limiting chong spam request
 const limiter = rateLimit({
   windowMs: 60 * 1000, // 1 phut
-  max: 30, // toi da 30 request/phut
+  max: 120, // du cho auto-refresh 5s + thao tac demo
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: 'Qua nhieu yeu cau, vui long thu lai sau' }
@@ -44,20 +57,80 @@ app.get('/api/summary', async (req, res) => {
   }
 });
 
+// Lay danh sach tin nhan dang ket trong hang doi loi orders.dlq
+app.get('/api/dlq', async (req, res) => {
+  const limit = Number(req.query.limit || 20);
+  try {
+    const { data } = await axios.get(`${INTEGRATION_URL}/api/v1/dashboard/dlq`, {
+      params: { limit },
+      timeout: 4000
+    });
+    return res.json(data);
+  } catch (err) {
+    // Fallback sang RabbitMQ Management API neu chua goi duoc Integration Service
+    try {
+      const { data } = await axios.post(
+        `${RABBITMQ_API}/queues/%2F/orders.dlq/get`,
+        { count: limit, ackmode: 'ack_requeue_true', encoding: 'auto' },
+        {
+          auth: { username: RABBITMQ_USER, password: RABBITMQ_PASS },
+          timeout: 4000
+        }
+      );
+      const messages = (Array.isArray(data) ? data : []).map((m) => {
+        let payload = m.payload;
+        if (typeof payload === 'string') {
+          try { payload = JSON.parse(payload); } catch {}
+        }
+        return {
+          eventId: payload?.eventId || null,
+          eventType: payload?.eventType || m.routing_key || null,
+          correlationId: payload?.correlationId || null,
+          redelivered: Boolean(m.redelivered),
+          payload
+        };
+      });
+      return res.json({ queue: 'orders.dlq', count: messages.length, messages });
+    } catch (rmqErr) {
+      return res.status(502).json({
+        error: 'Khong doc duoc hang doi loi orders.dlq',
+        detail: err.message
+      });
+    }
+  }
+});
+
+// Chuyen doi du lieu POS cu sang Canonical Data Model qua API AI cua Binh
+app.post('/api/ai/mapping', async (req, res) => {
+  try {
+    const { data } = await axios.post(`${GATEWAY}/api/v1/ai/mapping`, req.body, {
+      timeout: 15000
+    });
+    return res.json({ ok: true, result: data });
+  } catch (err) {
+    const status = err.response?.status || 502;
+    return res.status(status).json({
+      ok: false,
+      statusCode: status,
+      error: err.response?.data || err.message
+    });
+  }
+});
+
 // Nut "Chay kich ban" tren giao dien goi vao day
 app.post('/api/run/:scenario', async (req, res) => {
   const s = req.params.scenario;
   try {
     if (s === 'stock') {
-      const { data } = await axios.get(`${GATEWAY}/api/v1/products/SKU123/stock`);
-      return res.json({ ok: true, result: data });
+      const resp = await axios.get(`${GATEWAY}/api/v1/products/SKU123/stock`);
+      return res.json({ ok: true, statusCode: resp.status, result: resp.data });
     }
     if (s === 'order') {
-      const { data } = await axios.post(`${GATEWAY}/api/v1/orders`, {
+      const resp = await axios.post(`${GATEWAY}/api/v1/orders`, {
         customerId: 'CUS-001',
         items: [{ sku: 'SKU123', quantity: 2 }]
       });
-      return res.json({ ok: true, result: data });
+      return res.json({ ok: true, statusCode: resp.status, result: resp.data });
     }
     if (s === 'ratelimit') {
       const codes = [];
@@ -67,11 +140,16 @@ app.post('/api/run/:scenario', async (req, res) => {
           codes.push(r.status);
         } catch (e) { codes.push(e.response?.status || 0); }
       }
-      return res.json({ ok: true, result: { codes, so429: codes.filter(c => c === 429).length } });
+      return res.json({ ok: true, statusCode: 200, result: { codes, so429: codes.filter(c => c === 429).length } });
     }
     res.status(400).json({ error: 'Kich ban khong hop le' });
   } catch (err) {
-    res.status(500).json({ ok: false, error: err.response?.data || err.message });
+    const statusCode = err.response?.status || 500;
+    res.status(statusCode >= 400 && statusCode < 600 ? statusCode : 500).json({
+      ok: false,
+      statusCode,
+      error: err.response?.data || err.message
+    });
   }
 });
 
