@@ -37,8 +37,16 @@ pre{background:var(--term);color:#D6E4DC;font-family:var(--mono);font-size:12.5p
     padding:13px 15px;border-radius:5px;overflow-x:auto;margin:10px 0 0;white-space:pre-wrap;min-height:70px}
 .note{background:var(--amber-lite);border-left:3px solid var(--amber);padding:10px 13px;
       border-radius:0 4px 4px 0;font-size:13.5px;margin:14px 0}
+.charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px}
+.chart-box{position:relative;height:210px;margin-top:8px}
+textarea{width:100%;font-family:var(--mono);font-size:12.5px;line-height:1.5;padding:10px 12px;
+         border:1px solid var(--rule);border-radius:5px;background:var(--panel);color:var(--ink);
+         resize:vertical;margin-bottom:8px}
+.row-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:26px 0 10px}
+.row-head h2{margin:0}
 footer{color:var(--soft);font-size:12.5px;margin:30px 0 40px}
 </style>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
 </head>
 <body>
 
@@ -65,9 +73,33 @@ footer{color:var(--soft);font-size:12.5px;margin:30px 0 40px}
   </div>
   <pre id="out">Bấm một nút để chạy kịch bản.</pre>
 
-  <div class="note">
-    <strong>TODO của nhóm:</strong> thêm biểu đồ mã trạng thái bằng Chart.js, ô hiển thị nội dung
-    tin nhắn trong hàng đợi lỗi, và ô chuyển đổi dữ liệu bằng AI.
+  <h2>Biểu đồ trạng thái (Chart.js)</h2>
+  <div class="charts">
+    <div class="card">
+      <div class="n">Trạng thái hệ thống &amp; đơn hàng</div>
+      <div class="chart-box"><canvas id="systemChart"></canvas></div>
+    </div>
+    <div class="card">
+      <div class="n">Mã trạng thái HTTP (khi chạy kịch bản)</div>
+      <div class="chart-box"><canvas id="statusChart"></canvas></div>
+    </div>
+  </div>
+
+  <div class="row-head">
+    <h2>Hàng đợi lỗi (orders.dlq)</h2>
+    <button id="btnDlq" class="alt" type="button">Tải lại DLQ</button>
+  </div>
+  <pre id="dlqOut">Đang tải hàng đợi lỗi...</pre>
+
+  <h2>Chuyển đổi dữ liệu POS bằng AI</h2>
+  <div class="card">
+    <textarea id="posInput" rows="5">{"MA_SP":"SKU123","TEN_SP":"Ao thun ABC","So_Luong":3,"GiaBan":"1.250.000","NgayBan":"15/09/2026"}</textarea>
+    <div class="btns">
+      <button id="btnAiMap" type="button">Chuyển đổi bằng AI</button>
+      <button id="btnSampleJson" class="alt" type="button">Mẫu JSON POS cũ</button>
+      <button id="btnSampleXml" class="alt" type="button">Mẫu XML POS cũ</button>
+    </div>
+    <pre id="aiOut">Nhập dữ liệu POS cũ (JSON hoặc XML) rồi bấm "Chuyển đổi bằng AI".</pre>
   </div>
 
   <footer>Gateway <code>:8000</code> · RabbitMQ <code>:15672</code> · Dashboard <code>:3000</code></footer>
@@ -76,11 +108,87 @@ footer{color:var(--soft);font-size:12.5px;margin:30px 0 40px}
 <script>
 const $ = s => document.querySelector(s);
 
+const httpCounts = { '2xx': 0, '401/403': 0, '429': 0, 'Khác': 0 };
+let systemChart = null;
+let statusChart = null;
+
+function initCharts(){
+  if (typeof Chart === 'undefined') return;
+
+  systemChart = new Chart($('#systemChart'), {
+    type: 'bar',
+    data: {
+      labels: ['Hệ thống UP', 'Hệ thống DOWN', 'Tổng đơn', 'Đang xử lý', 'Tin nhắn DLQ'],
+      datasets: [{
+        label: 'Số lượng',
+        data: [0, 0, 0, 0, 0],
+        backgroundColor: ['#1F5E4A', '#B3341F', '#4A5A52', '#A8730B', '#B3341F'],
+        borderRadius: 4
+      }]
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      plugins: { legend: { display: false } },
+      scales: { y: { beginAtZero: true, ticks: { precision: 0 } } }
+    }
+  });
+
+  statusChart = new Chart($('#statusChart'), {
+    type: 'bar',
+    data: {
+      labels: Object.keys(httpCounts),
+      datasets: [{
+        label: 'Số request',
+        data: Object.values(httpCounts),
+        backgroundColor: ['#1F5E4A', '#A8730B', '#B3341F', '#6B7280'],
+        borderRadius: 4
+      }]
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      plugins: { legend: { display: false } },
+      scales: { y: { beginAtZero: true, ticks: { precision: 0 } } }
+    }
+  });
+}
+
+function recordStatusCode(code){
+  if (code >= 200 && code < 300) httpCounts['2xx'] += 1;
+  else if (code === 401 || code === 403) httpCounts['401/403'] += 1;
+  else if (code === 429) httpCounts['429'] += 1;
+  else httpCounts['Khác'] += 1;
+
+  if (statusChart) {
+    statusChart.data.datasets[0].data = Object.values(httpCounts);
+    statusChart.update();
+  }
+}
+
 function card(name, value, state){
   const cls = state === 'UP' ? 'up' : state === 'DOWN' ? 'down' : 'unk';
   const tcl = state === 'UP' ? 'up-t' : state === 'DOWN' ? 'down-t' : '';
   return `<div class="card"><div class="n">${name}</div>
           <div class="v ${tcl}"><span class="dot ${cls}"></span>${value}</div></div>`;
+}
+
+async function refreshDlq(){
+  try{
+    const r = await fetch('/api/dlq');
+    const d = await r.json();
+    if (!r.ok || d.error) {
+      $('#dlqOut').textContent = 'Không đọc được DLQ: ' + (d.error || r.status);
+      return;
+    }
+    if (!d.messages || d.messages.length === 0) {
+      $('#dlqOut').textContent = 'Không có tin nhắn lỗi nào trong orders.dlq.';
+      return;
+    }
+    $('#dlqOut').textContent = JSON.stringify(d, null, 2);
+  }catch(e){
+    $('#dlqOut').textContent = 'Lỗi khi tải DLQ: ' + e.message;
+  }
 }
 
 async function refresh(){
@@ -89,7 +197,8 @@ async function refresh(){
     const d = await r.json();
     if(d.error){ $('#systems').innerHTML = card('Integration Service','DOWN','DOWN'); return; }
 
-    $('#systems').innerHTML = Object.entries(d.legacySystems || {})
+    const legacyEntries = Object.entries(d.legacySystems || {});
+    $('#systems').innerHTML = legacyEntries
       .map(([k,v]) => card(k.toUpperCase(), v, v)).join('');
 
     const dlq = d.dlqDepth;
@@ -97,9 +206,23 @@ async function refresh(){
       card('Tổng đơn hàng', d.orders?.total ?? 0, '') +
       card('Đang xử lý', d.orders?.processing ?? 0, '') +
       card('Hàng đợi lỗi', dlq ?? '—', dlq > 0 ? 'DOWN' : 'UP');
+
+    if (systemChart) {
+      const upCount = legacyEntries.filter(([, v]) => v === 'UP').length;
+      const downCount = legacyEntries.filter(([, v]) => v === 'DOWN').length;
+      systemChart.data.datasets[0].data = [
+        upCount,
+        downCount,
+        d.orders?.total ?? 0,
+        d.orders?.processing ?? 0,
+        dlq ?? 0
+      ];
+      systemChart.update();
+    }
   }catch(e){
     $('#systems').innerHTML = card('Dashboard', 'mất kết nối', 'DOWN');
   }
+  refreshDlq();
 }
 
 document.querySelectorAll('button[data-s]').forEach(b => {
@@ -109,15 +232,68 @@ document.querySelectorAll('button[data-s]').forEach(b => {
     $('#out').textContent = 'Đang chạy...';
     try{
       const r = await fetch('/api/run/' + b.dataset.s, { method:'POST' });
-      $('#out').textContent = JSON.stringify(await r.json(), null, 2);
+      const data = await r.json();
+      $('#out').textContent = JSON.stringify(data, null, 2);
+
+      if (b.dataset.s === 'ratelimit' && Array.isArray(data?.result?.codes)) {
+        data.result.codes.forEach(recordStatusCode);
+      } else {
+        recordStatusCode(data?.statusCode || r.status);
+      }
     }catch(e){
       $('#out').textContent = 'Lỗi: ' + e.message;
+      recordStatusCode(0);
     }
     all.forEach(x => x.disabled = false);
     refresh();
   });
 });
 
+$('#btnDlq').addEventListener('click', refreshDlq);
+
+$('#btnSampleJson').addEventListener('click', () => {
+  $('#posInput').value = JSON.stringify({
+    MA_SP: 'SKU123',
+    TEN_SP: 'Ao thun ABC',
+    So_Luong: 3,
+    GiaBan: '1.250.000',
+    NgayBan: '15/09/2026'
+  }, null, 2);
+});
+
+$('#btnSampleXml').addEventListener('click', () => {
+  $('#posInput').value = '<PosTransaction><MaSP>SKU456</MaSP><TenSP>Quan Jean</TenSP><SoLuong>2</SoLuong><GiaBan>450.000</GiaBan><NgayBan>20/09/2026</NgayBan></PosTransaction>';
+});
+
+$('#btnAiMap').addEventListener('click', async () => {
+  const rawText = $('#posInput').value.trim();
+  if (!rawText) {
+    $('#aiOut').textContent = 'Vui lòng nhập dữ liệu POS trước khi gửi.';
+    return;
+  }
+  $('#btnAiMap').disabled = true;
+  $('#aiOut').textContent = 'Đang gọi API AI (/api/v1/ai/mapping)...';
+  try{
+    let rawData = rawText;
+    if (rawText.startsWith('{')) {
+      try { rawData = JSON.parse(rawText); } catch {}
+    }
+    const r = await fetch('/api/ai/mapping', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rawData })
+    });
+    const data = await r.json();
+    $('#aiOut').textContent = JSON.stringify(data, null, 2);
+    recordStatusCode(data?.statusCode || r.status);
+  }catch(e){
+    $('#aiOut').textContent = 'Lỗi gọi AI: ' + e.message;
+    recordStatusCode(0);
+  }
+  $('#btnAiMap').disabled = false;
+});
+
+initCharts();
 refresh();
 setInterval(refresh, 5000);
 </script>

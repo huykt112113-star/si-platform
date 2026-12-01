@@ -12,6 +12,18 @@ const DLX = 'retail.dlx';
 const MAX_RETRY = 3;
 
 let channel = null;
+// Luu cac (queueName:eventId) da xu ly thanh cong de chong trung khi RabbitMQ retry
+const processedEvents = new Set();
+
+function isProcessed(queueName, eventId) {
+  if (!eventId) return false;
+  return processedEvents.has(`${queueName}:${eventId}`);
+}
+
+function markProcessed(queueName, eventId) {
+  if (!eventId) return;
+  processedEvents.add(`${queueName}:${eventId}`);
+}
 
 /** Ket noi RabbitMQ, tu thu lai neu broker chua san sang */
 async function connect(retries = 10) {
@@ -95,11 +107,15 @@ async function consume(queueName, routingKey, handler) {
       return channel.nack(msg, false, false);
     }
 
-    // TODO Scenario 3: kiem tra eventId da xu ly chua truoc khi chay handler
-    // if (daXuLy(event.eventId)) return channel.ack(msg);
+    // Chong trung eventId (Scenario 3): neu queue nay da xu ly xong eventId nay roi thi bo qua
+    if (isProcessed(queueName, event.eventId)) {
+      console.log(`[${queueName}] bo qua su kien trung eventId=${event.eventId}`);
+      return channel.ack(msg);
+    }
 
     try {
       await handler(event.data, event);
+      markProcessed(queueName, event.eventId);
       channel.ack(msg);
       console.log(`[${queueName}] xu ly xong eventId=${event.eventId}`);
     } catch (err) {
@@ -133,4 +149,64 @@ async function queueDepth(queueName) {
   }
 }
 
-module.exports = { connect, publish, consume, queueDepth, EXCHANGE, DLX };
+/**
+ * Lay danh sach tin nhan dang ket trong hang doi loi (mac dinh orders.dlq)
+ * ma khong lam mat tin nhan (doc xong tra lai hang doi bang nack requeue=true).
+ */
+async function getDlqMessages(limit = 20, queueName = 'orders.dlq') {
+  if (!channel) return [];
+  const maxItems = Math.max(1, Math.min(Number(limit) || 20, 100));
+  const rawMsgs = [];
+  const items = [];
+
+  try {
+    for (let i = 0; i < maxItems; i++) {
+      const msg = await channel.get(queueName, { noAck: false });
+      if (!msg) break;
+      rawMsgs.push(msg);
+
+      const rawText = msg.content.toString('utf8');
+      let payload = rawText;
+      try {
+        payload = JSON.parse(rawText);
+      } catch {
+        // Giu nguyen chuoi tho neu body khong phai JSON
+      }
+
+      items.push({
+        eventId: payload?.eventId || null,
+        eventType: payload?.eventType || msg.fields?.routingKey || null,
+        correlationId: payload?.correlationId || null,
+        occurredAt: payload?.occurredAt || null,
+        redelivered: Boolean(msg.fields?.redelivered),
+        headers: msg.properties?.headers || {},
+        payload
+      });
+    }
+  } catch (err) {
+    console.error(`[messaging] Loi khi doc ${queueName}:`, err.message);
+  } finally {
+    // Tra lai toan bo tin nhan ve hang doi theo dung thu tu
+    for (const m of rawMsgs) {
+      try {
+        channel.nack(m, false, true);
+      } catch {
+        // Bo qua neu channel da dong
+      }
+    }
+  }
+
+  return items;
+}
+
+module.exports = {
+  connect,
+  publish,
+  consume,
+  queueDepth,
+  getDlqMessages,
+  isProcessed,
+  markProcessed,
+  EXCHANGE,
+  DLX
+};

@@ -436,6 +436,16 @@ app.get('/api/v1/dashboard/summary', async (req, res) => {
   }
 });
 
+app.get('/api/v1/dashboard/dlq', async (req, res) => {
+  try {
+    const limit = Number(req.query.limit || 20);
+    const messages = await messaging.getDlqMessages(limit, 'orders.dlq');
+    res.json({ queue: 'orders.dlq', count: messages.length, messages });
+  } catch (err) {
+    sendError(res, err, req.correlationId);
+  }
+});
+
 app.use((req, res) => {
   sendError(res, { code: 'NOT_FOUND', message: `Khong co endpoint ${req.method} ${req.path}`, status: 404 }, req.correlationId);
 });
